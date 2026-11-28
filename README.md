@@ -1,7 +1,7 @@
 # StikDebug Map — funzioni di viaggio
 
 Basato su StikDebug 3.2.2 (dal 28/11/2026; prima 3.1.11, copia in `vecchia-3.1.11`), con licenza AGPL-3.0 originale.
-Dalla 3.2.2 la guida usa la sessione condivisa di StikDebug: la simulazione resta attiva anche se esci dalla schermata della mappa, e Stop la ferma anche da una schermata riaperta (Pausa invece funziona solo nella schermata che ha avviato la guida).
+Dalla 3.2.2 la guida usa la sessione condivisa di StikDebug: la simulazione resta attiva anche se esci dalla schermata della mappa. Velocità, pausa e avanzamento stanno in uno stato condiviso (`DrivePlaybackState`), quindi Pausa, velocità e Stop funzionano anche da una schermata riaperta; se all'apertura resta un percorso che nessuna guida sta più seguendo, viene sbloccato e l'ultimo punto resta come posizione fissa. Si può preparare un percorso anche con una posizione fissa attiva: Play Route la sostituisce.
 Il workflow va su `xcode-27` (immagine GitHub con Xcode 27.1), perché dalla 3.2.1 StikDebug richiede Xcode 27.
 
 - Menu percorso → Scegli sulla mappa: due tocchi per partenza e arrivo.

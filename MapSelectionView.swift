@@ -19,6 +19,22 @@ private struct SavedDrive: Codable, Identifiable {
     var restoreAtEnd: Bool
 }
 
+/// Drive state shared by every copy of LocationSimulationView. The playback loop
+/// reads only this object and LocationSimulationSession, never the view's @State,
+/// so a drive keeps running (and can still be paused or slowed down) after the
+/// map screen is closed and opened again.
+private final class DrivePlaybackState: ObservableObject {
+    static let shared = DrivePlaybackState()
+    @Published var task: Task<Void, Never>?
+    @Published var speedKmh = 40.0
+    @Published var isPaused = false
+    @Published var restoreAtEnd = false
+    @Published var completedDistance = 0.0
+    @Published var playbackDistance = 0.0
+    @Published var activeSeconds = 0.0
+    private init() {}
+}
+
 private struct CoordinateSnapshot: Equatable {
     let latitude: Double
     let longitude: Double
@@ -747,7 +763,35 @@ struct LocationSimulationView: View {
     @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @State private var routeLoadTask: Task<Void, Never>?
     @State private var routeSpeedPrefetchTask: Task<Void, Never>?
-    @State private var routePlaybackTask: Task<Void, Never>?
+    @ObservedObject private var driveState = DrivePlaybackState.shared
+    private var routePlaybackTask: Task<Void, Never>? {
+        get { driveState.task }
+        nonmutating set { driveState.task = newValue }
+    }
+    private var speedKmh: Double {
+        get { driveState.speedKmh }
+        nonmutating set { driveState.speedKmh = newValue }
+    }
+    private var isPaused: Bool {
+        get { driveState.isPaused }
+        nonmutating set { driveState.isPaused = newValue }
+    }
+    private var restoreAtEnd: Bool {
+        get { driveState.restoreAtEnd }
+        nonmutating set { driveState.restoreAtEnd = newValue }
+    }
+    private var completedDistance: Double {
+        get { driveState.completedDistance }
+        nonmutating set { driveState.completedDistance = newValue }
+    }
+    private var playbackDistance: Double {
+        get { driveState.playbackDistance }
+        nonmutating set { driveState.playbackDistance = newValue }
+    }
+    private var activeSeconds: Double {
+        get { driveState.activeSeconds }
+        nonmutating set { driveState.activeSeconds = newValue }
+    }
     @State private var isBusy = false
     @State private var isLoadingRoute = false
     @State private var isPrefetchingRouteSpeeds = false
@@ -763,14 +807,7 @@ struct LocationSimulationView: View {
     @State private var selectingRouteOnMap = false
     @State private var selectingMultipleStops = false
     @State private var mapStops: [CLLocationCoordinate2D] = []
-    @State private var speedKmh = 40.0
     @State private var roundTrip = false
-    @State private var restoreAtEnd = false
-    @State private var isPaused = false
-    @State private var completedDistance = 0.0
-    @State private var playbackDistance = 0.0
-    @State private var activeSeconds = 0.0
-    @State private var playbackID = UUID()
     @State private var showDriveSettings = false
     @State private var showSavedDrives = false
     @State private var showSaveDrive = false
@@ -1044,19 +1081,21 @@ struct LocationSimulationView: View {
                 }
 
                 Menu {
+                    // A fixed pin may stay active while a drive is planned:
+                    // Play Route stops its resend loop before starting.
                     Button("Scegli sulla mappa") {
                         resetRouteSelection()
                         selectingRouteOnMap = true
                     }
-                    .disabled(hasActiveSimulation)
+                    .disabled(isRouteRunning)
                     Button("Aggiungi tappe sulla mappa") {
                         resetRouteSelection()
                         selectingRouteOnMap = true
                         selectingMultipleStops = true
                     }
-                    .disabled(hasActiveSimulation)
+                    .disabled(isRouteRunning)
                     Button("Percorsi salvati") { showSavedDrives = true }
-                        .disabled(hasActiveSimulation)
+                        .disabled(isRouteRunning)
                     Button("Cerca indirizzi") {
                         selectingRouteOnMap = false
                         showRouteSearch = true
@@ -1142,8 +1181,17 @@ struct LocationSimulationView: View {
                let drives = try? JSONDecoder().decode([SavedDrive].self, from: data) {
                 savedDrives = drives
             }
-            if routePlaybackTask != nil {
-                // This copy of the view is still driving: keep its own route state.
+            if routePlaybackTask == nil, simulationSession.routeCoordinates != nil {
+                // Nothing is driving this route any more: release it, otherwise
+                // isRouteRunning stays true and Play Route stays disabled. Keep
+                // the last simulated point as a fixed location.
+                LocationSimulationSession.shared.clearRoute()
+                if let lastPoint = simulationSession.coordinate {
+                    coordinate = lastPoint
+                    startResendLoop(with: lastPoint)
+                }
+            } else if routePlan != nil {
+                // This copy of the view already shows the running drive.
             } else if let routeCoordinates = simulationSession.routeCoordinates {
                 coordinate = nil
                 routePolyline = makeRoutePolyline(for: routeCoordinates)
@@ -1380,8 +1428,9 @@ struct LocationSimulationView: View {
         VStack(spacing: 8) {
             Text(routeStatusText).font(.footnote)
             if isLoadingRoute || isPrefetchingRouteSpeeds { ProgressView() }
-            if let plan = routePlan {
-                let total = isRouteRunning || playbackDistance > 0 ? playbackDistance : plan.distance * (roundTrip ? 2 : 1)
+            if routePlan != nil || routePlaybackTask != nil {
+                let planned = (routePlan?.distance ?? 0) * (roundTrip ? 2 : 1)
+                let total = isRouteRunning || playbackDistance > 0 ? playbackDistance : planned
                 let remaining = max(0, total - completedDistance)
                 ProgressView(value: min(completedDistance, max(total, 1)), total: max(total, 1))
                 Text(String(format: "%.1f / %.1f km · restano %.1f km", completedDistance / 1000, total / 1000, remaining / 1000))
@@ -1391,7 +1440,7 @@ struct LocationSimulationView: View {
             }
             HStack {
                 Text("\(Int(speedKmh)) km/h").font(.caption.monospaced())
-                Slider(value: $speedKmh, in: 5...130, step: 5).accessibilityLabel("Velocità km/h")
+                Slider(value: $driveState.speedKmh, in: 5...130, step: 5).accessibilityLabel("Velocità km/h")
             }
             if selectingMultipleStops {
                 HStack {
@@ -1421,7 +1470,7 @@ struct LocationSimulationView: View {
                         .disabled(routePlan == nil)
                     Button("Opzioni guida") { showDriveSettings = true }
                     Button("Reset", action: resetRouteSelection)
-                        .disabled(isBusy || hasActiveSimulation)
+                        .disabled(isBusy || isRouteRunning)
                 }
             }.buttonStyle(.bordered)
         }
@@ -1434,13 +1483,13 @@ struct LocationSimulationView: View {
             Form {
                 Section("Velocità") {
                     Text("\(Int(speedKmh)) km/h")
-                    Slider(value: $speedKmh, in: 5...130, step: 5)
+                    Slider(value: $driveState.speedKmh, in: 5...130, step: 5)
                     Text("Puoi cambiare velocità anche durante la guida.").font(.caption)
                 }
                 Section("Viaggio") {
                     Toggle("Andata e ritorno", isOn: $roundTrip).disabled(isRouteRunning || isBusy)
                     Text("Il ritorno ripercorre lo stesso tracciato al contrario; non ricalcola i sensi unici.").font(.caption)
-                    Toggle("Ripristina GPS reale all’arrivo", isOn: $restoreAtEnd)
+                    Toggle("Ripristina GPS reale all’arrivo", isOn: $driveState.restoreAtEnd)
                     Text("Se disattivato, la posizione rimane all’ultimo punto del viaggio.").font(.caption)
                 }
             }
@@ -1455,7 +1504,7 @@ struct LocationSimulationView: View {
                 if savedDrives.isEmpty { Text("Nessun percorso salvato. Calcola un tragitto e scegli Altro → Salva percorso.") }
                 ForEach(savedDrives) { drive in
                     Button(drive.name) {
-                        guard !hasActiveSimulation, !isBusy else { return }
+                        guard !isRouteRunning, !isBusy else { return }
                         let points = drive.points.compactMap { pair -> CLLocationCoordinate2D? in
                             guard pair.count == 2 else { return nil }
                             let point = CLLocationCoordinate2D(latitude: pair[0], longitude: pair[1])
@@ -1622,7 +1671,6 @@ struct LocationSimulationView: View {
     }
 
     private func cancelRoutePlayback(resetMarker: Bool) {
-        playbackID = UUID()
         isPaused = false
         routePlaybackTask?.cancel()
         routePlaybackTask = nil
@@ -1632,7 +1680,7 @@ struct LocationSimulationView: View {
     }
 
     private func selectRoutePointOnMap(_ coordinate: CLLocationCoordinate2D) {
-        guard !isBusy, !hasActiveSimulation else { return }
+        guard !isBusy, !isRouteRunning else { return }
         let title = String(format: "%.5f, %.5f", coordinate.latitude, coordinate.longitude)
         let selection = RouteSearchSelection(title: title, coordinate: coordinate)
         if selectingMultipleStops {
@@ -1747,40 +1795,42 @@ struct LocationSimulationView: View {
         var points = plan.displayCoordinates
         if roundTrip { points.append(contentsOf: plan.displayCoordinates.reversed().dropFirst()) }
         let itinerary = points
-        playbackDistance = distanceAlong(itinerary)
-        completedDistance = 0
-        activeSeconds = 0
-        isPaused = false
-        let runID = UUID()
-        playbackID = runID
+        let drive = DrivePlaybackState.shared
+        let session = LocationSimulationSession.shared
+        drive.playbackDistance = distanceAlong(itinerary)
+        drive.completedDistance = 0
+        drive.activeSeconds = 0
+        drive.isPaused = false
         routePlaybackTask = Task { @MainActor in
-            // The shared session outlives this view: Stop from a new copy of the
-            // view clears the route and ends this loop.
+            // Only shared objects are read here: the loop must not depend on the
+            // @State of a map screen that may have been closed. Stop (from any
+            // copy of the screen) clears the session route and ends the loop.
             func stillCurrent() -> Bool {
-                !Task.isCancelled && playbackID == runID &&
-                    LocationSimulationSession.shared.isCurrentRoute(routeID)
+                !Task.isCancelled && session.isCurrentRoute(routeID)
             }
             var segment = 0
             var offset = 0.0
+            var current = itinerary[0]
             var lastTick = Date()
             var holdTick = Date()
             while segment < itinerary.count - 1 {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 guard stillCurrent() else { return }
                 let now = Date()
-                // Do not jump ahead if iOS suspends the app.
-                let delta = min(0.75, max(0, now.timeIntervalSince(lastTick)))
+                // Real elapsed time, so slow replies from the phone do not slow
+                // the drive down; capped so a long suspension does not jump ahead.
+                let delta = min(5, max(0, now.timeIntervalSince(lastTick)))
                 lastTick = now
-                if isPaused {
-                    if now.timeIntervalSince(holdTick) >= 4, let point = routePlaybackCoordinate {
-                        let code = await sendLocationUpdate(for: point)
+                if drive.isPaused {
+                    if now.timeIntervalSince(holdTick) >= 4 {
+                        let code = await sendLocationUpdate(for: current)
                         guard stillCurrent() else { return }
                         if code != 0 { failPlayback(code); return }
                         holdTick = now
                     }
                     continue
                 }
-                var advance = speedKmh / 3.6 * delta
+                var advance = drive.speedKmh / 3.6 * delta
                 var moved = 0.0
                 while advance > 0 && segment < itinerary.count - 1 {
                     let a = itinerary[segment], b = itinerary[segment + 1]
@@ -1802,20 +1852,21 @@ struct LocationSimulationView: View {
                 let code = await sendLocationUpdate(for: point)
                 guard stillCurrent() else { return }
                 if code != 0 { failPlayback(code); return }
+                current = point
                 routePlaybackCoordinate = point
-                LocationSimulationSession.shared.updateCoordinate(point)
-                completedDistance = min(playbackDistance, completedDistance + moved)
-                activeSeconds += delta
+                session.updateCoordinate(point)
+                drive.completedDistance = min(drive.playbackDistance, drive.completedDistance + moved)
+                drive.activeSeconds += delta
             }
             guard stillCurrent() else { return }
-            routePlaybackTask = nil
+            drive.task = nil
             // Release the route so map taps, search and Reset work again (#490).
-            LocationSimulationSession.shared.clearRoute()
-            completedDistance = playbackDistance
+            session.clearRoute()
+            drive.completedDistance = drive.playbackDistance
             if let point = itinerary.last {
                 routePlaybackCoordinate = point
                 startResendLoop(with: point)
-                if restoreAtEnd { clear() }
+                if drive.restoreAtEnd { clear() }
             }
         }
     }
@@ -1823,8 +1874,9 @@ struct LocationSimulationView: View {
     private func failPlayback(_ code: Int32) {
         routePlaybackTask = nil
         isPaused = false
+        let lastPoint = LocationSimulationSession.shared.coordinate ?? routePlaybackCoordinate
         LocationSimulationSession.shared.clearRoute()
-        if let point = routePlaybackCoordinate { startResendLoop(with: point) }
+        if let lastPoint { startResendLoop(with: lastPoint) }
         alertTitle = "Guida interrotta"
         alertMessage = "Invio posizione non riuscito (\(code)). Controlla la connessione e usa Stop per ripristinare il GPS."
         connectionErrorMessage = "Code \(code): Could not continue route simulation."
