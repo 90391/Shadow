@@ -1,0 +1,55 @@
+name: Build StikDebug Map IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main", "master" ]
+permissions:
+  contents: read
+jobs:
+  build:
+    # StikDebug 3.2.1+ needs Xcode 27: GitHub's Xcode 27 image (macOS 27, Apple Silicon).
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - name: Checkout custom map
+        uses: actions/checkout@v6
+      - name: Checkout official StikDebug 3.2.2
+        uses: actions/checkout@v6
+        with:
+          repository: StikDebug/StikDebug
+          ref: '3.2.2'
+          path: upstream
+      - name: Apply map selection
+        run: cp MapSelectionView.swift upstream/StikDebug/Views/MapSelectionView.swift
+      - name: Configure Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.1'
+      - name: Build unsigned archive
+        working-directory: upstream
+        run: |
+          xcodebuild clean archive \
+            -project StikDebug.xcodeproj \
+            -scheme StikDebug \
+            -configuration Debug \
+            -archivePath build/StikDebug.xcarchive \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            SWIFT_OPTIMIZATION_LEVEL="-Onone" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4
+      - name: Package IPA
+        working-directory: upstream
+        run: |
+          mkdir -p Payload
+          cp -R build/StikDebug.xcarchive/Products/Applications/StikDebug.app Payload/
+          zip -qr StikDebug-Map.ipa Payload
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: StikDebug-Map-3.2.2
+          path: upstream/StikDebug-Map.ipa
+          retention-days: 30
