@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main", "master" ]
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     # StikDebug 3.2.1+ needs Xcode 27: GitHub's Xcode 27 image (macOS 27, Apple Silicon).
@@ -53,3 +53,14 @@ jobs:
           name: StikDebug-Map-3.2.2
           path: upstream/StikDebug-Map.ipa
           retention-days: 30
+      # Release asset: downloadable without signing in, also from Safari on the iPhone.
+      # Latest build: https://github.com/90391/Shadow/releases/latest/download/StikDebug-Map.ipa
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: map-3.2.2-build${{ github.run_number }}
+          name: StikDebug Map 3.2.2 (build ${{ github.run_number }})
+          target_commitish: ${{ github.sha }}
+          files: upstream/StikDebug-Map.ipa
+          make_latest: true
+          fail_on_unmatched_files: true
